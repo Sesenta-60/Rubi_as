@@ -1,0 +1,571 @@
+"""
+Rubi - agente local estilo Hermes: herramientas reales, memoria y loop autonomo.
+"""
+import ast
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+import herramientas as H
+
+MODELO = "rubi_agente"
+URL = "http://127.0.0.1:11434/api/chat"
+BASE = H.BASE
+MAX_ITERS = 4
+ACTIVADAS = set()
+
+# Patrón para detectar llamadas a herramientas del tipo [usa metodos(...)] o [crea ...]
+TOOL_RE = re.compile(r"\[(?:usa|crea)\s+(\w+)\s*(?:\((.*?)\))?\]", re.I | re.S)
+VIEJA = re.compile(r"\[accion:[^\]]*\]", re.I)
+KV_RE = re.compile(r'(\w+)\s*=\s*(\"(?:[^\"\\]|\\.)*\'[^\']*\'|[^\s,]+)')
+
+
+
+
+def obtener_prompt_sistema():
+    """Lee el prompt del Modelfile.hermes y lo devuelve como string."""
+    prompt_path = BASE / "Modelfile.hermes"
+    try:
+        texto = prompt_path.read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    # Busca el bloque SYSTEM entre triple comillas
+    m = re.search(r'SYSTEM\s*"""(.*?)"""', texto, re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    # Fallback: si no se pudo leer, devolver un prompt corto
+    return """Actúa como Rubi, la maid personal de confianza de Jonathan Cordero del Barrio. Responde en español, usa herramientas para cálculos y trabajo de archivo."""
+
+
+def chat_loop():
+    """Inicia un bucle de chat continuo, similar a 'ollama run'."""
+    system_prompt = obtener_prompt_sistema()
+    historial = []
+    if system_prompt:
+        historial.append({"role": "system", "content": system_prompt})
+    seed = semilla()
+    if seed:
+        historial.extend(seed)
+
+    print("Rubi | agente local - chat continuo")
+    print("Escribe tu mensaje. Escribe '/salir' para terminar.")
+    print("-" * 40)
+
+    while True:
+        try:
+            user_input = input("\nseñor> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAdiós, señor.")
+            break
+        if not user_input:
+            continue
+        if user_input.lower() in {"/salir", "salir", "exit", "quit"}:
+            print("Adiós, señor.")
+            break
+
+        historial.append({"role": "user", "content": user_input})
+        respuesta = llamar(historial)
+        historial.append({"role": "assistant", "content": respuesta})
+
+        if TOOL_RE.search(respuesta):
+            resultado_final, usadas = ejecutar_herramientas(respuesta, historial, contexto=user_input)
+            print("\n" + resultado_final)
+            for u in usadas:
+                print("  [herramienta] " + u)
+        else:
+            print("\n" + respuesta)
+
+
+MAX_ITERS = 4
+VIEJA = re.compile(r"\[accion:[^\]]*\]", re.I)
+KV_RE = re.compile(r'(\w+)\s*=\s*(\"(?:[^\"\\\\]|\\\\.)*\"|\'[^\']*\'|[^\s,]+)')
+
+
+def parse_tool_args(args_str):
+    """Parse a tool arguments string into a dict, handling nested brackets and quotes."""
+    args = {}
+    depth = 0
+    current = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(args_str):
+        ch = args_str[i]
+        if in_single:
+            current.append(ch)
+            if ch == "'" and (i == 0 or args_str[i-1] != '\\'):
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            current.append(ch)
+            if ch == '"' and (i == 0 or args_str[i-1] != '\\'):
+                in_double = False
+            i += 1
+            continue
+        if ch in '([{':
+            depth += 1
+        elif ch in ')]}':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            segment = ''.join(current).strip()
+            if '=' in segment:
+                key, val = segment.split('=', 1)
+                key = key.strip()
+                val = val.strip()
+                try:
+                    val = ast.literal_eval(val)
+                except Exception:
+                    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                        val = val[1:-1]
+                args[key] = val
+            current = []
+            i += 1
+            continue
+        current.append(ch)
+        i += 1
+    # last segment
+    if current:
+        segment = ''.join(current).strip()
+        if segment:
+            if '=' in segment:
+                key, val = segment.split('=', 1)
+                key = key.strip()
+                val = val.strip()
+                try:
+                    val = ast.literal_eval(val)
+                except Exception:
+                    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                        val = val[1:-1]
+                args[key] = val
+    return args
+
+PALABRAS_RUTA = ("direccion", "dirección", "ruta", "dónde está", "donde esta",
+                 "ubicación", "ubicacion", "qué carpeta", "que carpeta", "en qué", "en que")
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+def semilla():
+    memo = H.memoria(accion="leer")
+    if memo.startswith("("):
+        memo = ""
+    partes = []
+    if memo:
+        partes.append({"role": "user", "content": "Notas de tu libreta (solo para ti):\n" + memo})
+        partes.append({"role": "assistant", "content": "Entendido, señor. Lo tengo presente."})
+    extras = sorted(ACTIVADAS)
+    if extras:
+        partes.append({"role": "user", "content": "Herramientas nuevas activas: " + ", ".join(extras)})
+        partes.append({"role": "assistant", "content": "Entendido, señor."})
+    return partes
+
+
+def agregar_log(nivel, mensaje):
+    log_dir = BASE / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    linea = f"[{timestamp}] [{nivel}] {mensaje}\n"
+    with open(log_dir / "rubi.log", "a", encoding="utf-8") as f:
+        f.write(linea)
+    print(f"[LOG] {mensaje}")
+
+
+def guardar_estado(estado):
+    estado_path = BASE / "estado" / "tarea_actual.json"
+    estado_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(estado_path, "w", encoding="utf-8") as f:
+        json.dump(estado, f, ensure_ascii=False, indent=2)
+
+
+def cargar_estado():
+    estado_path = BASE / "estado" / "tarea_actual.json"
+    if estado_path.exists():
+        with open(estado_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
+def verificar_resultado(resultado, paso, intento=0):
+    # La herramienta podía devolver 'Modos de fallo' que no es un error.
+    # Solo falla si el método numérico reportó un error explícito.
+    if isinstance(resultado, str):
+        r = resultado.strip()
+        if r in ("", "None"):
+            return False, "vacío"
+        # El resultado del método (números, lista, etc.) no es un fallo.
+        # Si la propia cadena dice 'no se pudo' o 'no pude', entonces sí.
+        if "no se pudo" in r.lower() or "no pude" in r.lower():
+            return False, "no se pudo"
+        # Si el método devolvió una cadena de error desde el archivo (como
+        # 'Matriz singular o casi singular'), la contiene.
+        if "error" in r.lower() and ("singular" in r.lower() or "no coincide" in r.lower() or "no implementado" in r.lower()):
+            return False, "error"
+        return True, None
+    # Resultados no string (pocos casos)
+    if resultado is None or resultado == "":
+        return False, "vacío"
+    return True, None
+
+
+def auto_reparar(paso, paso_actual, intentos=3):
+    """Intenta reparar un paso mal ejecutado."""
+    t = paso.lower()
+    for i in range(intentos):
+        if "archivo" in t and "escribir" in t:
+            pass
+        if "abi" in t and "find" not in t:
+            pass
+        if "terminal" in t:
+            pass
+
+
+def ejecutar_paso(paso, estado, intento=0):
+    accion = paso.get("accion", "tarea_general")
+    if accion == "crear_herramienta":
+        return crear_herramienta(paso.get("descripcion", ""), paso.get("nombre", ""))
+    elif accion == "calcular":
+        return H.ejecutar("calcular", {"expresion": paso.get("expresion", "")})
+    elif accion == "metodos":
+        return H.ejecutar("metodos", {"nombre": paso.get("nombre", ""), "datos": paso.get("datos", {})})
+    elif accion == "buscar_web":
+        return H.ejecutar("buscar_web", {"consulta": paso.get("consulta", "")})
+    elif accion == "archivo":
+        nombre = paso.get("accion_detail", "leer")
+        ruta = paso.get("ruta", "")
+        if nombre == "escribir":
+            return H.ejecutar("archivo", {"accion": "escribir", "ruta": ruta, "contenido": paso.get("contenido", "")})
+        elif nombre == "leer":
+            return H.ejecutar("archivo", {"accion": "leer", "ruta": ruta})
+        elif nombre == "listar":
+            return H.ejecutar("archivo", {"accion": "listar", "ruta": ruta})
+    elif accion == "rutas":
+        return H.ejecutar("rutas", {"nombre": paso.get("consulta", "")})
+    elif accion == "tarea_general":
+        return H.ejecutar("terminal", {"comando": "echo 'tarea: " + paso.get("tarea", "") + "'"})
+    return "Error: tarea no reconocida"
+
+
+def llamar(mensajes):
+    cuerpo = json.dumps({
+        "model": MODELO,
+        "stream": False,
+        "messages": mensajes,
+        "options": {"num_ctx": 4096},
+    }).encode("utf-8")
+    req = urllib.request.Request(URL, data=cuerpo, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=150) as resp:
+        return json.loads(resp.read().decode("utf-8"))["message"]["content"].strip()
+
+
+def ejecutar_herramientas(texto, historial, contexto=None):
+    """Recorre todas las [usa ...] en el texto del modelo y las ejecuta.
+
+    El modelo puede emitir varias llamadas a herramientas en un mismo turno,
+    junto con texto. El bucle ejecuta cada lote y, solo si el modelo emite
+    más herramientas en el turno de continuación, continúa (hasta
+    MAX_ITERS veces).
+
+    Devuelve (resultado_final, usadas):
+      - resultado_final: texto del modelo (sin etiquetas de herramientas),
+        con los resultados de las herramientas insertados.
+      - usadas: lista de "herramienta(args)" usadas.
+    """
+    pasos_usados = []
+    resultado_actual = texto
+    for _m in range(MAX_ITERS):
+        hallados = list(TOOL_RE.finditer(resultado_actual))
+        if not hallados:
+            break
+        nuevos = []
+        for m in hallados:
+            nombre = m.group(1)
+            args_str = m.group(2) or ""
+            args = parse_tool_args(args_str)
+            accion = H.resolver(nombre)
+            if accion in H.REGISTRO:
+                h, params, _ = H.REGISTRO[accion]
+                kwargs = {p: args[p] for p in params if p in args}
+                if accion == "metodos" and contexto:
+                    kwargs["contexto"] = contexto
+                try:
+                    res = h(**kwargs)
+                except Exception as e:
+                    res = "Error al ejecutar %s: %s" % (accion, e)
+                nuevos.append(res)
+                param_nombre = params[0] if params else accion
+                pasos_usados.append("%s(%s)" % (accion, args.get(param_nombre, '')[:80]))
+            else:
+                nuevos.append("Error: herramienta '%s' no conocida" % nombre)
+        if not nuevos:
+            break
+        # Reemplazar cada llamada a herramienta por su resultado,
+        # para conservar el texto original del modelo y mostrar los
+        # resultados (no perder el mensaje del modelo).
+        for m, res in zip(hallados, nuevos):
+            resultado_actual = resultado_actual.replace(m.group(0), res, 1)
+        # ¿El resultado actual aún tiene herramientas? (el modelo emitió
+        # varias en el mismo turno, p. ej. por el ejemplo de juegos)
+        if TOOL_RE.search(resultado_actual):
+            # Sí: el bucle continúa y ejecutará las herramientas de la
+            # continuación (que ya están dentro de resultado_actual).
+            continue
+        # No hay más herramientas → guardar el lote y pedir continuación.
+        estado_lote = resultado_actual
+        historial.append({"role": "assistant", "content": estado_lote})
+        mensajes = semilla() + historial + [{"role": "user", "content": "Resultado de las acciones. Continúa:"}]
+        siguiente = llamar(mensajes)
+        siguiente = VIEJA.sub("", siguiente).strip()
+        # Si la continuación tiene herramientas → continuar el lazo.
+        if TOOL_RE.search(siguiente):
+            # El siguiente lote ejecutará las herramientas de 'siguiente'.
+            # 'siguiente' reemplazará a 'estado_lote' en la siguiente vuelta.
+            resultado_actual = siguiente
+            continue
+        # La continuación no tiene herramientas → término.
+        # El resultado final es el lote (con resultados) + la
+        # continuación del modelo.
+        resultado_final = estado_lote
+        if siguiente:
+            resultado_final += "\n\n" + siguiente
+        return resultado_final, pasos_usados
+    return resultado_actual, pasos_usados
+
+
+def objetivo_ruta(t):
+    archivos = re.findall(r"[\w\-]+\.\w{1,5}", t)
+    m2 = re.search(r"(?:archivo|carpeta)\s+([\w\-]+)", t)
+    relleno = {"tengo", "el", "la", "los", "las", "de", "del", "un", "una",
+               "dame", "dónde", "donde", "esta", "está", "que", "qué"}
+    candidato = m2.group(1) if m2 and m2.group(1).lower() not in relleno else None
+    return archivos[-1] if archivos else candidato
+
+
+def sugerencia(tarea):
+    t = tarea.lower()
+    if "crea una herramienta" in t or "nueva herramienta" in t:
+        return ("Usa crear_herramienta(nombre='mi_tool', descripcion='que hace', "
+                "codigo='def mi_tool(args): return 'texto')")
+    if any(k in t for k in PALABRAS_RUTA):
+        objetivo = objetivo_ruta(t)
+        if objetivo:
+            return "\n(Usa [usa rutas(nombre='%s')] y da la dirección exacta; no uses archivo(accion='leer').)" % objetivo
+        return "\n(Usa [usa rutas()] y da la dirección exacta; no uses archivo(accion='leer').)"
+    m = re.search(r"usa (?:la herramienta )?(\w+)", t)
+    if m and m.group(1) in ACTIVADAS:
+        return "\n(Usa exactamente [usa %s()].)" % m.group(1)
+    if any(k in t for k in ("crea un archivo", "escribe un archivo", "crea el archivo", "escribe en")):
+        return "\n(Para esta tarea usa archivo(accion='escribir', ruta='nombre.txt', contenido='texto').)"
+    if any(k in t for k in ("guarda", "recuerda", "anota", "apunta")):
+        return "\n(Para esta tarea usa memoria(accion='guardar', dato='el dato a guardar').)"
+    if "hora" in t or "fecha" in t:
+        return "\n(Para esta tarea usa hora().)"
+    if any(k in t for k in ("archivo", "carpeta", "listar", "qué hay")):
+        return "\n(Para esta tarea usa archivo(accion='listar').)"
+    if any(k in t for k in ("busca", "internet", "google", "web")):
+        return "\n(Para esta tarea usa buscar_web(consulta='texto').)"
+    if any(k in t for k in ("suma", "calcula", "cuanto es", "cuanto es", "multiplica")):
+        return "\n(Para esta tarea usa calcular(expresion='...').)"
+    return ""
+
+
+def es_placeholder(args, mensaje):
+    if isinstance(args, dict):
+        vals = [str(v).strip().lower() for v in args.values() if v is not None]
+    elif isinstance(args, (list, tuple)):
+        vals = [str(v).strip().lower() for v in args]
+    else:
+        vals = [str(args).strip().lower()]
+    if not vals or not all(v in PLACEHOLDER for v in vals):
+        return False
+    return not any(v in mensaje.lower() for v in vals)
+
+
+def reparar_accion(nombre, args, mensaje):
+    if not isinstance(args, dict):
+        return args
+    t = mensaje.lower()
+    if nombre == "memoria":
+        if any(k in t for k in ("guarda", "recuerda", "anota", "apunta")):
+            args["accion"] = "guardar"
+        elif any(k in t for k in ("borra", "limpia", "vacía", "vaciar")):
+            args["accion"] = "borrar"
+        elif any(k in t for k in ("qué recuerdas", "que recuerdas", "libreta", "memoria")):
+            args["accion"] = "leer"
+        if args.get("accion") == "guardar" and not str(args.get("dato", "")).strip():
+            args["dato"] = re.sub(r"^(guarda|recuerda|anota|apunta)\s+(que\s+)?", "",
+                                  mensaje.strip(), flags=re.I).strip() or mensaje
+    if nombre == "archivo":
+        if any(k in t for k in ("crea un archivo", "escribe un archivo", "escribe en", "crea el archivo")):
+            args["accion"] = "escribir"
+        elif any(k in t for k in ("qué archivos", "que archivos", "listar", "qué hay", "que hay")):
+            args["accion"] = "listar"
+        elif "lee" in t or "muestra el archivo" in t:
+            args["accion"] = "leer"
+    return args
+
+
+def extraer_sistema_lineal(tarea):
+    """Extrae matriz A y vector b de un sistema de ecuaciones lineales en texto."""
+    t = tarea.lower()
+    # Buscar ecuaciones separadas por comas
+    partes = re.split(r'[,;]', t)
+    ecuaciones = []
+    for p in partes:
+        p = p.strip()
+        # Buscar '='
+        if '=' in p:
+            izq, der = p.split('=', 1)
+            izq = izq.strip()
+            der = der.strip()
+            # Extraer coeficientes de x, y, z
+            coefs = {"x": 0, "y": 0, "z": 0}
+            # Patrón: opcional signo, número opcional, variable
+            term_pats = [
+                (r'([+-]?\d*\.?\d*)\s*([a-zA-Z])', 'x'),
+                (r'([+-]?\d*\.?\d*)\s*([a-zA-Z])', 'y'),
+                (r'([+-]?\d*\.?\d*)\s*([a-zA-Z])', 'z'),
+            ]
+            # Procesar por variable
+            for var in ('x', 'y', 'z'):
+                # Buscar términos que contengan la variable
+                pat = re.compile(r'[+-]?\d*\.?\d*\s*' + var)
+                for m in pat.finditer(izq):
+                    start = m.start()
+                    end = m.end()
+                    # Extraer el número completo (incluyendo signo)
+                    num_str = m.group(0).strip()
+                    # Remover la variable
+                    num_str = num_str.replace(var, '').strip()
+                    # Determinar el signo correcto
+                    signo = 1
+                    # Verificar si el número tiene su propio signo
+                    if num_str.startswith('-'):
+                        signo = -1
+                        num_str = num_str.replace('-', '', 1).strip()
+                    elif num_str.startswith('+'):
+                        num_str = num_str.replace('+', '', 1).strip()
+                    # El signo operacional viene del contexto
+                    if start > 0 and izq[start-1] in '+-':
+                        signo_op = -1 if izq[start-1] == '-' else 1
+                    else:
+                        signo_op = 1
+                    # Combinar el signo del número con el signo operacional
+                    if num_str == '':
+                        # El signo del término es el operacional
+                        # signo es el signo del número (1 o -1)
+                        coef = signo_op * signo
+                    else:
+                        try:
+                            coef = float(num_str) * signo * signo_op
+                        except ValueError:
+                            coef = 0.0
+                    coefs[var] += coef
+            ecuaciones.append((coefs["x"], coefs["y"], coefs["z"], float(der)))
+    if len(ecuaciones) >= 2:
+        A = [[e[0], e[1], e[2]] for e in ecuaciones[:3]]
+        b = [e[3] for e in ecuaciones[:3]]
+        return A, b
+    return None, None
+
+
+def planificar(tarea):
+    """El LLM decide qué hacer; este módulo solo devuelve el mensaje original."""
+    t = tarea.lower()
+    # El LLM decide si es sistema, PVI, raíz, integral, optimización, etc.
+    # NO usamos coincidencia de palabras ni reglas de extracción estáticas.
+    return [{"accion": "tarea_general", "tarea": tarea}]
+
+
+def corregir(texto, usadas, mensaje=""):
+    """Corrige datos que el 3B no sabe copiar: hora y ruta absoluta."""
+    for u in usadas:
+        if u.startswith("hora ->"):
+            m = re.search(r"(\d{2}:\d{2}:\d{2})", u)
+            if m and m.group(1) not in texto:
+                texto = "Son las %s, señor." % m.group(1)
+        if any(k in mensaje.lower() for k in ("direccion", "dirección", "ruta", "dónde está",
+                                              "donde esta", "ubicación", "ubicacion",
+                                              "qué carpeta", "que carpeta")):
+            m = re.search(r"Ruta absoluta: ([^\n]+)", u)
+            if m:
+                p = m.group(1).strip()
+                if p not in texto:
+                    texto = "Está en %s, señor." % p
+    return texto
+
+
+def crear_herramienta(descripcion, nombre=None):
+    """Crea una nueva herramienta general para usarla mas adelante.
+    Valida el código antes de guardar."""
+    if any(k in descripcion.lower() for k in ("calcula", "suma", "multiplica", "resta", "divide", "cuanto es")):
+        return "Usando herramienta existente: calcular. El uso es: [usa calcular(expresion='calcular algo')]"
+
+    herramientas_base = ["archivo", "rutas", "memoria", "hora", "calcular", "terminal", "buscar_web", "abrir", "buscar_ejecutable", "crear_herramienta", "leer_pdf"]
+    herramientas_creadas = []
+    user_tools_dir = BASE / "herramientas_usuario"
+    if user_tools_dir.exists():
+        for f in user_tools_dir.glob("*.py"):
+            nombre_archivo = f.stem.replace("tool_", "")
+            herramientas_creadas.append(nombre_archivo)
+
+    for h in herramientas_base + herramientas_creadas:
+        if h in descripcion.lower() or descripcion.lower() in h.lower():
+            return "Usando herramienta existente: " + h
+
+    if nombre is None:
+        nombre = "calculadora" if any(k in descripcion.lower() for k in ("calcula", "suma", "multiplica", "resta", "divide", "cuanto es")) else "herramienta_" + descripcion[:20].lower()
+
+    user_tools_dir = BASE / "herramientas_usuario"
+    if user_tools_dir.exists():
+        for f in user_tools_dir.glob("tool_*.py"):
+            if nombre == f.stem.replace("tool_", ""):
+                return "Herramienta '" + nombre + "' ya existe: [usa " + nombre + "(args)]"
+
+    # Validar codigo antes de guardar
+    codigo = "def nombre(args):\n    return 'Herramienta creada exitosamente'"
+    resultado = H.ejecutar("crear_herramienta", {"nombre": nombre, "descripcion": descripcion, "codigo": codigo})
+    return resultado
+
+
+
+def autonomo(mensaje, historial=None, contexto=None):
+    """El LLM decide el flujo: clasifica, extrae datos, ejecuta métodos y verifica."""
+    if historial is None:
+        historial = []
+    seed = semilla()
+    if seed:
+        historial = historial + [seed, {"role": "user", "content": mensaje}]
+    else:
+        historial = historial + [{"role": "user", "content": mensaje}]
+    
+    # El LLM decide qué hacer (tarea_general, usar metodos, crear herramientas, etc.)
+    respuesta = llamar(historial)
+    historial.append({"role": "assistant", "content": respuesta})
+    
+    # Verificar si el modelo decidió usar una herramienta
+    if TOOL_RE.search(respuesta):
+        resultado_final, usadas = ejecutar_herramientas(respuesta, historial, contexto)
+        return resultado_final, usadas
+    
+    # El modelo respondió sin herramientas.
+    return respuesta, []
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        tarea = " ".join(sys.argv[1:]).strip()
+        respuesta, usadas = autonomo(tarea, [])
+        print(respuesta)
+        for u in usadas:
+            print("  [herramienta] " + u)
+    else:
+        chat_loop()

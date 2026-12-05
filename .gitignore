@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.log
+estado/*.json
+estado/*.sqlite3
+estado/*.sqlite3-*
+memoria.txt

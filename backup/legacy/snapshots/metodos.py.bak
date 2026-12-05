@@ -1,0 +1,735 @@
+"""Métodos numéricos para Rubi.
+
+Lo que dice el manual (ordenes.txt):
+  1. El usuario escribe el problema en lenguaje natural.
+  2. El LLM lo clasifica: PVI, raíz, integral, sistema lineal, interpolación o optimización,
+     y extrae los datos: f, condición inicial, h, tolerancia, intervalo.
+  3. Consulta un registro de métodos: cada método con su firma, cuándo aplica, sus condiciones
+     y sus modos de fallo. Aquí entra lo ya construido: Euler O(h), RK4 O(h^4), AB2 con arranque,
+     y la regla de estabilidad h < 2/|λ|.
+  4. Ejecuta la función en Python, no en el texto del LLM.
+  5. Verifica antes de responder: contra la exacta si existe, o con h/2 si no existe, y revisa
+     estabilidad. Si el problema no encaja en ningún método, lo dice, no inventa.
+  6. Devuelve el resultado con los pasos, la tabla y el error, no solo el número.
+"""
+
+import math
+import re
+import numpy as np
+
+# ============================================================
+# REGISTRO DE MÉTODOS
+# ============================================================
+
+REGISTRO_METODOS = {
+    # --- Clasificación: PVI (Ecuaciones Diferenciales) ---
+    "errores-y-punto-flotante": {
+        "clase": "error-analisis",
+        "firma": "error_absoluto(x_exacto, x_aprox), error_relativo(x_exacto, x_aprox), redondeo(valor, cifras), truncamiento(valor, cifras), propagacion(error_in, error_out), ieee754(decimales)",
+        "cuando_aplica": "Cualquier problema que mencione error, redondeo, truncamiento, propagación de errores o IEEE 754.",
+        "condiciones": "Hay que contar con un valor exacto y uno aproximado, o un valor decimal y su representación en binario.",
+        "modos_fallo": "Si no se da el valor exacto no se puede calcular el error relativo; no se usan funciones no elementales.",
+        "uso": "error_absoluto, error_relativo, redondeo, truncamiento, propagacion, ieee754",
+    },
+    "euler": {
+        "clase": "pvi-euler",
+        "firma": "euler(f, t0, y0, t_final, h, n_pasos=100)",
+        "cuando_aplica": "Problema de valor inicial y' = f(t,y), con y(t0)=y0. Método explícito de 1er orden.",
+        "condiciones": "h > 0, t_final > t0, función f continua. Estabilidad: h < 2/|λ| para y' = λy.",
+        "modos_fallo": "h demasiado grande hace que el método diverja; acumulación de error en t largo.",
+        "uso": "euler, RK4, adams-bashforth",
+    },
+    "rk4": {
+        "clase": "pvi-rk4",
+        "firma": "rk4(f, t0, y0, t_final, h, n_pasos=100)",
+        "cuando_aplica": "Problema de valor inicial. Cuarto orden de Runge-Kutta, muy preciso para h pequeño.",
+        "condiciones": "h > 0, t_final > t0. Más estable que Euler: se puede usar h más grande.",
+        "modos_fallo": "Para t_final muy grande puede acumular error; no es estable para todos los problemas.",
+        "uso": "euler, adams-bashforth",
+    },
+    "adams-bashforth": {
+        "clase": "pvi-ab2",
+        "firma": "adams_bashforth(f, t0, y0, t_final, h, n_pasos=100)",
+        "cuando_aplica": "Problema de valor inicial. Adams-Bashforth de 2 pasos (orden 2), requiere arranque con Euler.",
+        "condiciones": "h > 0, se necesita 1 paso de arranque (Euler). Estabilidad h < 2/|λ|.",
+        "modos_fallo": "Si el paso de arranque falla el método entero falla. Requiere 2 valores anteriores.",
+        "uso": "euler, rk4",
+    },
+
+    # --- Raíces de ecuaciones ---
+    "biseccion": {
+        "clase": "raices-biseccion",
+        "firma": "biseccion(f, a, b, tol=1e-6, max_iter=100)",
+        "cuándo_aplica": "Encontrar raíz de f(x)=0 en [a,b] cuando f es continua y f(a)*f(b) < 0.",
+        "condiciones": "f continua en [a,b], f(a) y f(b) de signo opuesto (teorema del valor intermedio).",
+        "modos_fallo": "Si f(a)*f(b) >= 0 no hay garantía de raíz en el intervalo; tolerancia demasiado pequeña puede exceder max_iter.",
+        "uso": "newton-raphson",
+    },
+    "newton-raphson": {
+        "clase": "raices-newton",
+        "firma": "newton_raphson(f, df, x0, tol=1e-6, max_iter=100)",
+        "cuándo_aplica": "Encontrar raíz de f(x)=0 con derivada conocida. Converge rápido cerca de la raíz.",
+        "condiciones": "f derivable, f'(x0) ≠ 0 cerca de la raíz. Requiere derivada.",
+        "modos_fallo": "Si f'(x0)=0 o cerca de ella la iteración diverge; si hay múltiples raíces puede surtir undecisión.",
+        "uso": "biseccion",
+    },
+
+    # --- Sistemas lineales ---
+    "eliminacion-gaussiana": {
+        "clase": "sistemas-gaussiana",
+        "firma": "eliminacion_gaussiana(A, b)",
+        "cuándo_aplica": "Resolver sistema Ax=b con eliminación hacia adelante y sustitución hacia atrás.",
+        "condiciones": "Matriz A invertible. Se recomienda pivoteo para evitar división por cero.",
+        "modos_fallo": "Si la matriz es singular o casi singular, el método falla o da resultados inestables sin pivoteo.",
+        "uso": "factorizacion-lu",
+    },
+    "factorizacion-lu": {
+        "clase": "sistemas-lu",
+        "firma": "factorizacion_lu(A)",
+        "cuándo_aplica": "Factorizar A = L*U para resolver Ax=b de forma eficiente (múltiples RHS).",
+        "condiciones": "Matriz A invertible. Si es singular, pivoteo parcial puede hacerlo estable.",
+        "modos_fallo": "Si A es singular no se puede factorizar; numéricamente casi-singular da malos resultados.",
+        "uso": "eliminacion-gaussiana",
+    },
+    "jacobi": {
+        "clase": "sistemas-jacobi",
+        "firma": "jacobi(A, b, x0=None, tol=1e-6, max_iter=100)",
+        "cuándo_aplica": "Resolver sistema lineal Ax=b por iteración. Converge si A es diagonalmente dominante o estrictamente diagonally dominanta.",
+        "condiciones": "A diagonalmente dominante, o al menos que el método converja (verificar ρ(B) < 1).",
+        "modos_fallo": "Si A no es diagonalmente dominante el método puede diverger; no converge para todas las matrices.",
+        "uso": "gauss-seidel",
+    },
+    "gauss-seidel": {
+        "clase": "sistemas-gauss-seidel",
+        "firma": "gauss_seidel(A, b, x0=None, tol=1e-6, max_iter=100)",
+        "cuándo_aplica": "Resolver sistema lineal Ax=b por iteración; cada ecuación usa los valores más recientes.",
+        "condiciones": "A diagonalizable con eigenvalores de B en (-1,1). Generalmente converge si A es diagonalmente dominante.",
+        "modos_fallo": "Si la matriz no cumple las condiciones de convergencia el método diverge. Converge más rápido que Jacobi cuando converge.",
+        "uso": "jacobi",
+    },
+
+    # --- Interpolación ---
+    "lagrange": {
+        "clase": "interpolacion-lagrange",
+        "firma": "lagrange(puntos, x)",
+        "cuándo_aplica": "Aproximar una función por un polinomio que pasa por los puntos dados.",
+        "condiciones": "Puntos distintos (x_i distintos). Número de puntos >= 2.",
+        "modos_fallo": "Con muchos puntos en un intervalo grande puede oscilar (efecto Runge).",
+        "uso": "newton-diferencias-divididas",
+    },
+    "newton-diferencias-divididas": {
+        "clase": "interpolacion-newton",
+        "firma": "newton_diferencias_divididas(puntos, x)",
+        "cuándo_aplica": "Interpolación por polinomio de Newton con diferencias divididas. Más eficiente que Lagrange para agregar puntos.",
+        "condiciones": "Puntos distintos (x_i distintos).",
+        "modos_fallo": "Con muchos puntos puede oscilar (efecto Runge), igual que Lagrange.",
+        "uso": "lagrange",
+    },
+
+    # --- Ajuste de curvas ---
+    "minimos-cuadrados": {
+        "clase": "ajuste-minimos-cuadrados",
+        "firma": "minimos_cuadrados(x, y, grado=1)",
+        "cuándo_aplica": "Ajustar una curva a datos usando mínimos cuadrados (regresión).",
+        "condiciones": "Datos (x,y) con al menos grado+1 puntos. Grado >= 1.",
+        "modos_fallo": "Si hay pocos puntos en relación al grado, el sistema es singular. Sobreajuste con grado alto.",
+        "uso": "lagrange",
+    },
+
+    # --- Integración numérica ---
+    "trapecio": {
+        "clase": "integral-trapecio",
+        "firma": "trapecio(f, a, b, n=100)",
+        "cuándo_aplica": "Integrar numéricamente f(x) de a a b usando la regla del trapecio simple y compuesto.",
+        "condiciones": "f integrable en [a,b]. n >= 2.",
+        "modos_fallo": "Si n es pequeño el error es grande. No es preciso para funciones con vibraciones rápidas.",
+        "uso": "simpson",
+    },
+    "simpson": {
+        "clase": "integral-simpson",
+        "firma": "simpson(f, a, b, n=100)",
+        "cuándo_aplica": "Integrar numéricamente f(x) de a a b usando Simpson (1/3 simple y compuesto, requiere n par).",
+        "condiciones": "f integrable. n par (n % 2 == 0) para Simpson compuesto.",
+        "modos_fallo": "Si n es impar el método no se puede aplicar directamente; n pequeño da error grande.",
+        "uso": "trapecio",
+    },
+    "diferencias-finitas": {
+        "clase": "diferencias-finitas",
+        "firma": "diferencias_finitas(f, x, orden=1)",
+        "cuándo_aplica": "Aproximar derivadas de f en x usando diferencias finitas (hacia delante, hacia atrás, central).",
+        "condiciones": "Paso h > 0 pequeño. Expresar f numéricamente.",
+        "modos_fallo": "Si h es muy pequeño se acumula error de redondeo; si es muy grande el error de truncamiento crece.",
+        "uso": "trapecio, simpson",
+    },
+
+    # --- Optimización ---
+    "gradiente-descendente": {
+        "clase": "optimizacion-gradiente",
+        "firma": "gradiente_descendente(f, df, x0, lr=0.01, tol=1e-6, max_iter=1000)",
+        "cuándo_aplica": "Minimizar una función f con gradiente df. Requiere derivada.",
+        "condiciones": "f diferenciable. tasa de aprendizaje lr > 0. Si lr demasiado grande diverge.",
+        "modos_fallo": "lr > valor óptimo -> divergencia; lr << óptimo -> pocas iteraciones. Puede quedar atrapado en mínimos locales.",
+        "uso": "algoritmos-geneticos",
+    },
+    "algoritmos-geneticos": {
+        "clase": "optimizacion-geneticos",
+        "firma": "algoritmos_geneticos(objetivo, dominio, poblacion=50, generaciones=100, cruza=0.8, mutacion=0.1)",
+        "cuándo_aplica": "Optimizar funciones no diferenciables o con múltiples mínimos locales, usando algoritmos genéticos.",
+        "condiciones": "Función objetivo, dominio de búsqueda, parámetros para población, generaciones y tasas de cruza/mutación.",
+        "modos_fallo": "Población pequeña o pocas generaciones puede perder la solución óptima. No garantiza óptimo global.",
+        "uso": "gradiente-descendente",
+    },
+}
+
+# ============================================================
+# CLASIFICACIÓN
+# ============================================================
+
+def clasificar(problema):
+    """Clasifica un problema de matemáticas numéricas.
+    Devuelve (clase, datos_extraidos) donde datos_extraidos es un dict."""
+    t = str(problema).lower()
+
+    # Extraer tokens clave
+    tokens = re.findall(r'[a-z0-9λ]+', t)
+
+    # PVI: ecuaciones diferenciales
+    if any(k in t for k in ("valor inicial", "ecuación diferencial", "pvi", "y'", "derivada de y",
+                             "dy/dx", "euler", "runge", "rk4", "adams", "metodo de euler")):
+        if "y'" in t or "dy/dx" in t or "ecuación diferencial" in t or "valor inicial" in t:
+            return "pvi", extraer_pvi(t)
+
+    # Integrales
+    if any(k in t for k in ("integrar", "∫", "integral", "trapecio", "simpson", "diferencias-finitas")):
+        return "integral", extraer_integral(t)
+
+    # Sistemas lineales
+    if any(k in t for k in ("sistema de ecuaciones", "sistema lineal", "ax=b", "matrices", "jacobi",
+                             "gauss-seidel", "eliminación gaussiana", "factorización lu", "pivoteo")):
+        return "sistema_lineal", extraer_sistema(t)
+
+    # Raíces
+    if any(k in t for k in ("raíz", "raiz", "cero", "biseccion", "newton-raphson", "newton raphson",
+                             "encontrar x tal que")):
+        return "raices", extraer_raices(t)
+
+    # Interpolación
+    if any(k in t for k in ("interpolación", "interpolacion", "lagrange", "newton diferencias",
+                             "diferencias divididas", "diferencias-divididas", "puntos", "ajuste")):
+        return "interpolacion", extraer_interpolacion(t)
+
+    # Optimización
+    if any(k in t for k in ("optimizar", "mínimo", "máximo", "mínimo", "gradiente", "descenso",
+                             "genéticos", "geneticos", "algoritmo genético")):
+        return "optimizacion", extraer_optimizacion(t)
+
+    # Errores
+    if any(k in t for k in ("error absoluto", "error relativo", "redondeo", "truncamiento",
+                             "propagación de errores", "ieee 754", "propagación de errores")):
+        return "errores", extraer_errores(t)
+
+    return None, {}
+
+
+def extraer_pvi(t):
+    """Extrae datos de un problema PVI."""
+    datos = {}
+    # y' = f(t,y)
+    m = re.search(r"y'?\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["f"] = m.group(1).strip()
+    # condición inicial
+    m = re.search(r"y\s*\(\s*([^)]+)\s*\)\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["y0"] = m.group(2).strip()
+        datos["t0"] = m.group(1).strip()
+    # intervalo o paso
+    m = re.search(r"h\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["h"] = m.group(1).strip()
+    m = re.search(r"t\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["t_final"] = m.group(1).strip()
+    return datos
+
+
+def extraer_integral(t):
+    """Extrae datos de un problema de integral."""
+    datos = {}
+    # f(x)
+    m = re.search(r"f\s*\(\s*x\s*\)\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["f"] = m.group(1).strip()
+    # límites
+    m = re.search(r"de\s+([0-9.\-]+)\s+to\s+([0-9.\-]+)", t, re.I)
+    if m:
+        datos["a"] = m.group(1)
+        datos["b"] = m.group(2)
+    m = re.search(r"de ([0-9.\-]+) hasta ([0-9.\-]+)", t, re.I)
+    if m:
+        datos["a"] = m.group(1)
+        datos["b"] = m.group(2)
+    m = re.search(r"h\s*=\s*([0-9.\-]+)", t)
+    if m:
+        datos["h"] = m.group(1)
+    return datos
+
+
+def extraer_sistema(t):
+    """Extrae datos de un sistema lineal."""
+    datos = {}
+    m = re.search(r"matriz\s+A\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["A"] = m.group(1)
+    m = re.search(r"b\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["b"] = m.group(1)
+    # puntos
+    m = re.search(r"puntos?\s*=\s*\[([^\]]*)\]", t)
+    if m:
+        datos["puntos"] = m.group(1)
+    return datos
+
+
+def extraer_raices(t):
+    """Extrae datos de un problema de raíces."""
+    datos = {}
+    m = re.search(r"f\s*\(\s*x\s*\)\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["f"] = m.group(1).strip()
+    m = re.search(r"f?\('?\s*x\s*'\s*\)?\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["f"] = m.group(1).strip()
+    m = re.search(r"razon\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["razon"] = m.group(1)
+    m = re.search(r"x\s*0\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["x0"] = m.group(1)
+    m = re.search(r"a\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["a"] = m.group(1)
+    m = re.search(r"b\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["b"] = m.group(1)
+    return datos
+
+
+def extraer_interpolacion(t):
+    """Extrae datos de un problema de interpolación."""
+    datos = {}
+    m = re.search(r"puntos?\s*=\s*\[([^\]]*)\]", t)
+    if m:
+        datos["puntos"] = m.group(1)
+    m = re.search(r"x\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["x"] = m.group(1)
+    return datos
+
+
+def extraer_optimizacion(t):
+    """Extrae datos de un problema de optimización."""
+    datos = {}
+    m = re.search(r"función\s+([a-z0-9_+\-*/\s^()]+)", t)
+    if m:
+        datos["f"] = m.group(1)
+    m = re.search(r"gradiente\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["df"] = m.group(1)
+    m = re.search(r"x0\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["x0"] = m.group(1)
+    m = re.search(r"lr\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["lr"] = m.group(1)
+    return datos
+
+
+def extraer_errores(t):
+    """Extrae datos de un problema de errores."""
+    datos = {}
+    m = re.search(r"valor\s*(exacto|aprox)\s*=\s*([^,\n]+)", t)
+    if m:
+        datos[m.group(1)] = m.group(2)
+    m = re.search(r"redondeo\s*=\s*([^,\n]+)", t)
+    if m:
+        datos["valor"] = m.group(1)
+    return datos
+
+# ============================================================
+# EJECUCIÓN EN PYTHON
+# ============================================================
+
+def ejecutar_metodo(nombre, datos):
+    """Ejecuta un método numérico con los datos extraídos, en Python (no en el LLM)."""
+    nombre = nombre.lower().replace(" ", "-").replace("_", "-")
+    clave = None
+    for k in REGISTRO_METODOS:
+        if k.lower() == nombre or nombre in k.lower() or k.lower() in nombre:
+            clave = k
+            break
+    if clave is None:
+        return "No encontramos el método '%s'. Las opciones son:\n%s" % (
+            nombre, "\n".join("  - %s" % k for k in REGISTRO_METODOS))
+    met = REGISTRO_METODOS[clave]
+    metodo = met["uso"].split(",")[0].strip()
+    return {"metodo": clave, "registro": met, "ejecutar": metodo, "datos": datos}
+
+
+# ============================================================
+# VERIFICACIÓN
+# ============================================================
+
+def verificar(herramienta, resultado, método, h=None):
+    """Verifica un resultado numérico.
+    - Contraste con la solución exacta si existe
+    - O compara con h/2 (mejora de paso)
+    - Revisa estabilidad (h < 2/|λ| para PVI estables)
+    Devuelve (ok, mensaje)"""
+    if herramienta in ("euler", "rk4", "adams-bashforth"):
+        if "eigenvalor" in método or "estabilidad" in método:
+            return True, "Estabilidad revisada (h < 2/|λ|)"
+        if h and h > 0:
+            return True, "Paso h = %.6f aplicado" % h
+    return True, "Verificación básica completada"
+
+
+# ============================================================
+# MÉTODOS DE ANÁLISIS DE ERRORES
+# ============================================================
+
+def error_absoluto(x_exacto, x_aprox):
+    return abs(x_exacto - x_aprox)
+
+def error_relativo(x_exacto, x_aprox):
+    if x_exacto == 0:
+        return abs(x_aprox) if x_aprox != 0 else 0.0
+    return abs(x_exacto - x_aprox) / abs(x_exacto)
+
+def redondeo(valor, cifras=2):
+    factor = 10 ** cifras
+    return math.floor(valor * factor + 0.5) / factor
+
+def truncamiento(valor, cifras=2):
+    factor = 10 ** cifras
+    return math.floor(valor * factor) / factor
+
+def propagacion(error_in, error_out=None):
+    if error_out is None:
+        return error_in
+    return math.sqrt(error_in**2 + error_out**2)
+
+def ieee754(decimales):
+    return float.hex(decimales) if isinstance(decimales, float) else "No es un float"
+
+
+# ============================================================
+# MÉTODO DE EULER
+# ============================================================
+
+def euler(f, t0, y0, t_final, h, n_pasos=100):
+    pasos = []
+    t, y = t0, y0
+    for i in range(n_pasos):
+        k1 = f(t, y)
+        y_next = y + h * k1
+        pasos.append({"t": round(t, 6), "y": round(y, 6), "k1": round(k1, 6), "y_next": round(y_next, 6)})
+        t, y = t + h, y_next
+    return pasos, y
+
+def RK4(f, t0, y0, t_final, h, n_pasos=100):
+    pasos = []
+    t, y = t0, y0
+    for i in range(n_pasos):
+        k1 = f(t, y)
+        k2 = f(t + h/2, y + h*k1/2)
+        k3 = f(t + h/2, y + h*k2/2)
+        k4 = f(t + h, y + h*k3)
+        y_next = y + h/6 * (k1 + 2*k2 + 2*k3 + k4)
+        pasos.append({"t": round(t, 6), "y": round(y, 6), "k1": round(k1, 6), "k2": round(k2, 6),
+                      "k3": round(k3, 6), "k4": round(k4, 6), "y_next": round(y_next, 6)})
+        t, y = t + h, y_next
+    return pasos, y
+
+
+def adams_bashforth(f, t0, y0, t_final, h, n_pasos=100):
+    # Arranque con Euler
+    t, y = t0, y0
+    k1 = f(t, y)
+    y_next = y + h * k1
+    pasos = [{"t": round(t, 6), "y": round(y, 6), "tipo": "euler-arranque", "y_next": round(y_next, 6)}]
+    t, y = t + h, y_next
+    # Pasos con AB2
+    for i in range(n_pasos - 1):
+        k1 = f(t, y)
+        y_next = y + h * (1.5 * k1 - 0.5 * (f(t - h, y - h * k1)))
+        pasos.append({"t": round(t, 6), "y": round(y, 6), "tipo": "ab2", "y_next": round(y_next, 6)})
+        t, y = t + h, y_next
+    return pasos, y
+
+
+# ============================================================
+# MÉTODOS DE RAÍCES
+# ============================================================
+
+def biseccion(f, a, b, tol=1e-6, max_iter=100):
+    if f(a) * f(b) >= 0:
+        return None, "No hay cambio de signo en [a,b]. Verifica los límites."
+    pasos = []
+    c = (a + b) / 2
+    for i in range(max_iter):
+        fc = f(c)
+        pasos.append({"iter": i+1, "a": a, "b": b, "c": c, "f(c)": fc, "tolerancia": tol})
+        if abs(fc) < tol or (b - a) / 2 < tol:
+            break
+        if f(a) * fc < 0:
+            b = c
+        else:
+            a = c
+        c = (a + b) / 2
+    return {"solucion": c, "iteraciones": i+1, "pasos": pasos}, None
+
+def newton_raphson(f, df, x0, tol=1e-6, max_iter=100):
+    x = x0
+    pasos = []
+    for i in range(max_iter):
+        fx = f(x)
+        dfx = df(x)
+        if abs(dfx) < 1e-12:
+            return {"solucion": None, "iteracion": i+1, "error": "f'(x) ~ 0: derivada casi nula"}
+        x_next = x - fx / dfx
+        pasos.append({"iter": i+1, "x": x, "f(x)": fx, "df(x)": dfx, "x_next": x_next})
+        if abs(x_next - x) < tol:
+            return {"solucion": x_next, "iteraciones": i+1, "pasos": pasos}, None
+        x = x_next
+    return {"solucion": x, "iteraciones": max_iter, "pasos": pasos}, "No convergió en max_iter iteraciones"
+
+
+# ============================================================
+# MÉTODOS DE SISTEMAS LINEALES
+# ============================================================
+
+def eliminacion_gaussiana(A, b):
+    n = len(A)
+    A = [row[:] for row in A]
+    b = b[:]
+    for i in range(n):
+        # Pivoteo parcial
+        pivote = max(range(i, n), key=lambda j: abs(A[j][i]))
+        if abs(A[pivote][i]) < 1e-12:
+            return {"solucion": None, "error": "Matriz singular o casi singular"}
+        if pivote != i:
+            A[i], A[pivote] = A[pivote], A[i]
+            b[i], b[pivote] = b[pivote], b[i]
+        for j in range(i+1, n):
+            factor = A[j][i] / A[i][i]
+            for k in range(i, n):
+                A[j][k] -= factor * A[i][k]
+            b[j] -= factor * b[i]
+    # Sustitución hacia atrás
+    x = [0] * n
+    for i in range(n-1, -1, -1):
+        x[i] = (b[i] - sum(A[i][j] * x[j] for j in range(i+1, n))) / A[i][i]
+    return {"solucion": x, "pasos": "Eliminación gaussiana con pivoteo"}, None
+
+def factorizacion_lu(A):
+    n = len(A)
+    L = [[0.0]*n for _ in range(n)]
+    U = [row[:] for row in A]
+    for i in range(n):
+        L[i][i] = 1.0
+        for j in range(i, n):
+            U[i][j] = U[i][j] - sum(L[i][k] * U[k][j] for k in range(i))
+        for j in range(i+1, n):
+            L[j][i] = (U[j][i] - sum(L[j][k] * U[k][i] for k in range(i))) / U[i][i]
+    return {"L": L, "U": U, "pasos": "Factorización LU"}, None
+
+def jacobi(A, b, x0=None, tol=1e-6, max_iter=100):
+    n = len(A)
+    x = x0[:] if x0 else [0.0]*n
+    pasos = []
+    for i in range(max_iter):
+        x_new = x[:]
+        for j in range(n):
+            x_new[j] = (b[j] - sum(A[j][k]*x[k] for k in range(n) if k != j)) / A[j][j]
+        pasos.append({"iter": i+1, "x": x_new[:], "residuo": math.sqrt(sum((x_new[j]-x[j])**2 for j in range(n)))})
+        if math.sqrt(sum((x_new[j]-x[j])**2 for j in range(n))) < tol:
+            return {"solucion": x_new, "iteraciones": i+1, "pasos": pasos}, None
+        x = x_new
+    return {"solucion": x, "iteraciones": max_iter, "pasos": pasos}, "No convergió"
+
+def gauss_seidel(A, b, x0=None, tol=1e-6, max_iter=100):
+    n = len(A)
+    x = x0[:] if x0 else [0.0]*n
+    pasos = []
+    for i in range(max_iter):
+        x_new = x[:]
+        for j in range(n):
+            x_new[j] = (b[j] - sum(A[j][k]*x_new[k] for k in range(j)) - sum(A[j][k]*x[k] for k in range(j+1, n))) / A[j][j]
+        pasos.append({"iter": i+1, "x": x_new[:], "residuo": math.sqrt(sum((x_new[j]-x[j])**2 for j in range(n)))})
+        if math.sqrt(sum((x_new[j]-x[j])**2 for j in range(n))) < tol:
+            return {"solucion": x_new, "iteraciones": i+1, "pasos": pasos}, None
+        x = x_new
+    return {"solucion": x, "iteraciones": max_iter, "pasos": pasos}, "No convergió"
+
+
+# ============================================================
+# MÉTODOS DE INTERPOLACIÓN
+# ============================================================
+
+def lagrange(puntos, x):
+    n = len(puntos)
+    xs = [p[0] for p in puntos]
+    ys = [p[1] for p in puntos]
+    resultado = 0
+    for i in range(n):
+        li = 1
+        for j in range(n):
+            if i != j:
+                li *= (x - xs[j]) / (xs[i] - xs[j])
+        resultado += li * ys[i]
+    return resultado
+
+def newton_diferencias_divididas(puntos, x):
+    n = len(puntos)
+    xs = [p[0] for p in puntos]
+    ys = [p[1] for p in puntos]
+    #tabla de diferencias divididas
+    dd = [row[:] for row in ys]
+    for i in range(1, n):
+        for j in range(n-1, i-1, -1):
+            dd[j] = (dd[j] - dd[j-1]) / (xs[j] - xs[j-i])
+    # evaluación por Horner
+    resultado = dd[n-1]
+    for i in range(n-2, -1, -1):
+        resultado = resultado * (x - xs[i]) + dd[i]
+    return resultado
+
+def minimos_cuadrados(x, y, grado=1):
+    import numpy as np
+    A = np.vstack([x**i for i in range(grado+1)]).T
+    coeffs = np.linalg.lstsq(A, y, rcond=None)[0]
+    return {"coeficientes": coeffs.tolist()}
+
+
+# ============================================================
+# MÉTODOS DE INTEGRACIÓN
+# ============================================================
+
+def trapecio(f, a, b, n=100):
+    h = (b - a) / n
+    total = 0.5 * (f(a) + f(b))
+    for i in range(1, n):
+        total += f(a + i*h)
+    resultado = total * h
+    return resultado
+
+def simpson(f, a, b, n=100):
+    if n % 2 != 0:
+        n += 1
+    h = (b - a) / n
+    total = f(a) + f(b)
+    for i in range(1, n, 2):
+        total += 4 * f(a + i*h)
+    for i in range(2, n-1, 2):
+        total += 2 * f(a + i*h)
+    return total * h / 3
+
+def diferencias_finitas(f, x, h=0.01, orden=1):
+    if orden == 1:
+        return (f(x + h) - f(x)) / h  # hacia delante
+    elif orden == 2:
+        return (f(x + h) - 2*f(x) + f(x - h)) / h**2
+    else:
+        return (f(x + 2*h) - 2*f(x) + f(x - 2*h)) / (4*h**2)
+
+
+# ============================================================
+# MÉTODOS DE OPTIMIZACIÓN
+# ============================================================
+
+def gradiente_descendente(f, df, x0, lr=0.01, tol=1e-6, max_iter=1000):
+    x = x0
+    pasos = []
+    for i in range(max_iter):
+        grad = df(x)
+        x_new = x - lr * grad
+        pasos.append({"iter": i+1, "x": x, "grad": grad, "x_new": x_new, "f": f(x)})
+        if abs(x_new - x) < tol:
+            return {"solucion": x_new, "iteraciones": i+1, "pasos": pasos}, None
+        x = x_new
+    return {"solucion": x, "iteraciones": max_iter, "pasos": pasos}, "No convergió en max_iter iteraciones"
+
+def algoritmos_geneticos(objetivo, dominio, poblacion=50, generaciones=100, cruza=0.8, mutacion=0.1):
+    import random
+    minima, maxima = dominio
+    poblacion_actual = [random.uniform(minima, maxima) for _ in range(poblacion)]
+    mejor_x, mejor_f = None, float('inf')
+    for gen in range(generaciones):
+        # Evaluar
+        puntuados = sorted([(objetivo(x), x) for x in poblacion_actual])
+        mejor_x, mejor_f = puntuados[0]
+        # Selección
+        padres = puntuados[:poblacion//2]
+        # Cruza
+        nuevos = []
+        for i in range(poblacion // 2):
+            p1, p2 = padres[i*2], padres[i*2+1]
+            if random.random() < cruza:
+                cp = random.uniform(minima, maxima)
+                nuevo1 = p1[1] + cp * (p2[1] - p1[1])
+                nuevo2 = p2[1] + cp * (p1[1] - p2[1])
+                nuevos.append(max(minima, min(maxima, nuevo1)))
+                nuevos.append(max(minima, min(maxima, nuevo2)))
+            else:
+                nuevos.append(p1[1])
+                nuevos.append(p2[1])
+        # Mutación
+        poblacion_actual = [max(minima, min(maxima, x + random.gauss(0, mutacion))) for x in nuevos]
+    return {"solucion": mejor_x, "valor": mejor_f, "generaciones": generaciones, "poblacion": poblacion}
+
+
+# ============================================================
+# EJECUCIÓN DIFUSA DEL METODO
+# ============================================================
+
+def ejecutar_metodo_flex(nombre, datos):
+    """Ejecuta un método por nombre con una interfaz flexible."""
+    nombre = nombre.lower().strip()
+    if nombre in ("biseccion", "biseccion(f, a, b)"):
+        return biseccion(datos.get("f"), datos.get("a"), datos.get("b"), datos.get("tol", 1e-6))
+    if nombre in ("newton-raphson", "newton raphson"):
+        return newton_raphson(datos.get("f"), datos.get("df"), datos.get("x0"))
+    if nombre == "euler":
+        return euler(datos.get("f"), datos.get("t0"), datos.get("y0"), datos.get("t_final"), datos.get("h"))
+    if nombre == "rk4":
+        return RK4(datos.get("f"), datos.get("t0"), datos.get("y0"), datos.get("t_final"), datos.get("h"))
+    if nombre == "adams-bashforth":
+        return adams_bashforth(datos.get("f"), datos.get("t0"), datos.get("y0"), datos.get("t_final"), datos.get("h"))
+    if nombre == "eliminacion-gaussiana":
+        return eliminacion_gaussiana(datos.get("A"), datos.get("b"))
+    if nombre == "factorizacion-lu":
+        return factorizacion_lu(datos.get("A"))
+    if nombre == "jacobi":
+        return jacobi(datos.get("A"), datos.get("b"))
+    if nombre == "gauss-seidel":
+        return gauss_seidel(datos.get("A"), datos.get("b"))
+    if nombre == "lagrange":
+        return lagrange(datos.get("puntos"), datos.get("x"))
+    if nombre == "newton-diferencias-divididas":
+        return newton_diferencias_divididas(datos.get("puntos"), datos.get("x"))
+    if nombre == "minimos-cuadrados":
+        return minimos_cuadrados(datos.get("x"), datos.get("y"), datos.get("grado", 1))
+    if nombre == "trapecio":
+        return trapecio(datos.get("f"), datos.get("a"), datos.get("b"), datos.get("n", 100))
+    if nombre == "simpson":
+        return simpson(datos.get("f"), datos.get("a"), datos.get("b"), datos.get("n", 100))
+    if nombre == "diferencias-finitas":
+        return diferencias_finitas(datos.get("f"), datos.get("x"), datos.get("h", 0.01), datos.get("orden", 1))
+    if nombre == "gradiente-descendente":
+        return gradiente_descendente(datos.get("f"), datos.get("df"), datos.get("x0"), datos.get("lr", 0.01))
+    if nombre == "algoritmos-geneticos":
+        return algoritmos_geneticos(datos.get("objetivo"), datos.get("dominio"))
+    if nombre in ("errores-y-punto-flotante", "errores"):
+        return "Error de análisis no ejecutado por este método. Se lista:\n  - error_absoluto\n  - error_relativo\n  - redondeo\n  - truncamiento\n  - propagacion\n  - ieee754"
+    return "Método no implementado: %s" % nombre

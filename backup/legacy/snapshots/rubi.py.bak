@@ -1,0 +1,413 @@
+"""
+Rubi - agente local estilo Hermes: herramientas reales, memoria y loop autonomo.
+"""
+import ast
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+import herramientas as H
+
+MODELO = "rubi_agente"
+URL = "http://127.0.0.1:11434/api/chat"
+BASE = H.BASE
+MAX_ITERS = 4
+ACTIVADAS = set()
+
+TOOL_RE = re.compile(r"\[(?:usa|crea)_herramienta\s+(\w+)\s*(?:\((.*?)\))?\]", re.I | re.S)
+VIEJA = re.compile(r"\[accion:[^\]]*\]", re.I)
+KV_RE = re.compile(r'(\w+)\s*=\s*(\"(?:[^\"\\]|\\.)*\'[^\']*\'|[^\s,]+)')
+
+PALABRAS_RUTA = ("direccion", "dirección", "ruta", "dónde está", "donde esta",
+                 "ubicación", "ubicacion", "qué carpeta", "que carpeta", "en qué", "en que")
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+def semilla():
+    memo = H.memoria(accion="leer")
+    if memo.startswith("("):
+        memo = ""
+    partes = []
+    if memo:
+        partes.append({"role": "user", "content": "Notas de tu libreta (solo para ti):\n" + memo})
+        partes.append({"role": "assistant", "content": "Entendido, señor. Lo tengo presente."})
+    extras = sorted(ACTIVADAS)
+    if extras:
+        partes.append({"role": "user", "content": "Herramientas nuevas activas: " + ", ".join(extras)})
+        partes.append({"role": "assistant", "content": "Entendido, señor."})
+    return partes
+
+
+def agregar_log(nivel, mensaje):
+    log_dir = BASE / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    linea = f"[{timestamp}] [{nivel}] {mensaje}\n"
+    with open(log_dir / "rubi.log", "a", encoding="utf-8") as f:
+        f.write(linea)
+    print(f"[LOG] {mensaje}")
+
+
+def guardar_estado(estado):
+    estado_path = BASE / "estado" / "tarea_actual.json"
+    estado_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(estado_path, "w", encoding="utf-8") as f:
+        json.dump(estado, f, ensure_ascii=False, indent=2)
+
+
+def cargar_estado():
+    estado_path = BASE / "estado" / "tarea_actual.json"
+    if estado_path.exists():
+        with open(estado_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
+def verificar_resultado(resultado, paso, intento=0):
+    if "ERROR" in str(resultado).upper() or "FALLO" in str(resultado).upper():
+        return False, "error"
+    if "no se pudo" in str(resultado).lower() or "no pude" in str(resultado).lower():
+        return False, "no se pudo"
+    if not resultado or str(resultado).strip() in ("", "None"):
+        return False, "vacío"
+    return True, None
+
+
+def auto_reparar(paso, paso_actual, intentos=3):
+    """Intenta reparar un paso mal ejecutado."""
+    t = paso.lower()
+    for i in range(intentos):
+        if "archivo" in t and "escribir" in t:
+            pass
+        if "abi" in t and "find" not in t:
+            pass
+        if "terminal" in t:
+            pass
+
+
+def ejecutar_paso(paso, estado, intento=0):
+    accion = paso.get("accion", "tarea_general")
+    if accion == "crear_herramienta":
+        return crear_herramienta(paso.get("descripcion", ""), paso.get("nombre", ""))
+    elif accion == "calcular":
+        return H.ejecutar("calcular", {"expresion": paso.get("expresion", "")})
+    elif accion == "buscar_web":
+        return H.ejecutar("buscar_web", {"consulta": paso.get("consulta", "")})
+    elif accion == "archivo":
+        nombre = paso.get("accion_detail", "leer")
+        ruta = paso.get("ruta", "")
+        if nombre == "escribir":
+            return H.ejecutar("archivo", {"accion": "escribir", "ruta": ruta, "contenido": paso.get("contenido", "")})
+        elif nombre == "leer":
+            return H.ejecutar("archivo", {"accion": "leer", "ruta": ruta})
+        elif nombre == "listar":
+            return H.ejecutar("archivo", {"accion": "listar", "ruta": ruta})
+    elif accion == "rutas":
+        return H.ejecutar("rutas", {"nombre": paso.get("consulta", "")})
+    elif accion == "tarea_general":
+        return H.ejecutar("terminal", {"comando": "echo 'tarea: " + paso.get("tarea", "") + "'"})
+    return "Error: tarea no reconocida"
+
+
+def llamar(mensajes):
+    cuerpo = json.dumps({
+        "model": MODELO,
+        "stream": False,
+        "messages": mensajes,
+        "options": {"num_ctx": 4096},
+    }).encode("utf-8")
+    req = urllib.request.Request(URL, data=cuerpo, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=150) as resp:
+        return json.loads(resp.read().decode("utf-8"))["message"]["content"].strip()
+
+
+def ejecutar_herramientas(texto, historial):
+    """Recorre todas las [usa ...] en el texto del modelo y las ejecuta."""
+    import copy
+    resultado_final = texto
+    pasos_usados = []
+    for _m in range(3):  # máximo 3 iteraciones de herramientas
+        hallados = list(TOOL_RE.finditer(resultado_final))
+        if not hallados:
+            break
+        nuevos = []
+        for m in hallados:
+            nombre = m.group(1)
+            args_str = m.group(2)
+            if not args_str:
+                continue
+            args = {}
+            for par in re.finditer(r'(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\s,]+)', args_str, re.I):
+                k = par.group(1)
+                v = par.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                    v = v[1:-1]
+                args[k] = v
+            accion = resolver(nombre)
+            if accion in REGISTRO or accion in H.REGISTRO:
+                h = H.REGISTRO.get(accion, (lambda *a, **k: "Error: herramienta %s no registrada" % accion))[0]
+                params = H.REGISTRO.get(accion, (lambda *a, **k: None))[1]
+                kwargs = {}
+                for p in params:
+                    if p in args:
+                        kwargs[p] = args[p]
+                try:
+                    res = h(**kwargs)
+                except Exception as e:
+                    res = "Error al ejecutar %s: %s" % (accion, e)
+                nuevos.append(res)
+                pasos_usados.append("%s(%s)" % (accion, args.get(params[0], '')[:80]))
+            else:
+                nuevos.append("Error: herramienta '%s' no conocida" % nombre)
+        if not nuevos:
+            break
+        resultado_final = "\n".join(nuevos)
+        historial.append({"role": "assistant", "content": resultado_final})
+        # Pedir el siguiente paso al modelo
+        mensajes = semilla() + historial + [{"role": "user", "content": "Resultado de las acciones. Continúa:"}]
+        resultado_final = llamar(mensajes)
+        resultado_final = VIEJA.sub("", TOOL_RE.sub("", resultado_final)).strip()
+    return resultado_final, pasos_usados
+
+
+def objetivo_ruta(t):
+    archivos = re.findall(r"[\w\-]+\.\w{1,5}", t)
+    m2 = re.search(r"(?:archivo|carpeta)\s+([\w\-]+)", t)
+    relleno = {"tengo", "el", "la", "los", "las", "de", "del", "un", "una",
+               "dame", "dónde", "donde", "esta", "está", "que", "qué"}
+    candidato = m2.group(1) if m2 and m2.group(1).lower() not in relleno else None
+    return archivos[-1] if archivos else candidato
+
+
+def sugerencia(tarea):
+    t = tarea.lower()
+    if "crea una herramienta" in t or "nueva herramienta" in t:
+        return ("Usa crear_herramienta(nombre='mi_tool', descripcion='que hace', "
+                "codigo='def mi_tool(args): return 'texto')")
+    if any(k in t for k in PALABRAS_RUTA):
+        objetivo = objetivo_ruta(t)
+        if objetivo:
+            return "\n(Usa [usa rutas(nombre='%s')] y da la dirección exacta; no uses archivo(accion='leer').)" % objetivo
+        return "\n(Usa [usa rutas()] y da la dirección exacta; no uses archivo(accion='leer').)"
+    m = re.search(r"usa (?:la herramienta )?(\w+)", t)
+    if m and m.group(1) in ACTIVADAS:
+        return "\n(Usa exactamente [usa %s()].)" % m.group(1)
+    if any(k in t for k in ("crea un archivo", "escribe un archivo", "crea el archivo", "escribe en")):
+        return "\n(Para esta tarea usa archivo(accion='escribir', ruta='nombre.txt', contenido='texto').)"
+    if any(k in t for k in ("guarda", "recuerda", "anota", "apunta")):
+        return "\n(Para esta tarea usa memoria(accion='guardar', dato='el dato a guardar').)"
+    if "hora" in t or "fecha" in t:
+        return "\n(Para esta tarea usa hora().)"
+    if any(k in t for k in ("archivo", "carpeta", "listar", "qué hay")):
+        return "\n(Para esta tarea usa archivo(accion='listar').)"
+    if any(k in t for k in ("busca", "internet", "google", "web")):
+        return "\n(Para esta tarea usa buscar_web(consulta='texto').)"
+    if any(k in t for k in ("suma", "calcula", "cuanto es", "cuanto es", "multiplica")):
+        return "\n(Para esta tarea usa calcular(expresion='...').)"
+    return ""
+
+
+def es_placeholder(args, mensaje):
+    if isinstance(args, dict):
+        vals = [str(v).strip().lower() for v in args.values() if v is not None]
+    elif isinstance(args, (list, tuple)):
+        vals = [str(v).strip().lower() for v in args]
+    else:
+        vals = [str(args).strip().lower()]
+    if not vals or not all(v in PLACEHOLDER for v in vals):
+        return False
+    return not any(v in mensaje.lower() for v in vals)
+
+
+def reparar_accion(nombre, args, mensaje):
+    if not isinstance(args, dict):
+        return args
+    t = mensaje.lower()
+    if nombre == "memoria":
+        if any(k in t for k in ("guarda", "recuerda", "anota", "apunta")):
+            args["accion"] = "guardar"
+        elif any(k in t for k in ("borra", "limpia", "vacía", "vaciar")):
+            args["accion"] = "borrar"
+        elif any(k in t for k in ("qué recuerdas", "que recuerdas", "libreta", "memoria")):
+            args["accion"] = "leer"
+        if args.get("accion") == "guardar" and not str(args.get("dato", "")).strip():
+            args["dato"] = re.sub(r"^(guarda|recuerda|anota|apunta)\s+(que\s+)?", "",
+                                  mensaje.strip(), flags=re.I).strip() or mensaje
+    if nombre == "archivo":
+        if any(k in t for k in ("crea un archivo", "escribe un archivo", "escribe en", "crea el archivo")):
+            args["accion"] = "escribir"
+        elif any(k in t for k in ("qué archivos", "que archivos", "listar", "qué hay", "que hay")):
+            args["accion"] = "listar"
+        elif "lee" in t or "muestra el archivo" in t:
+            args["accion"] = "leer"
+    return args
+
+
+def planificar(tarea):
+    """Convierte una tarea en una lista de pasos a ejecutar."""
+    t = tarea.lower()
+    pasos = []
+    if any(k in t for k in ("crea una herramienta", "nueva herramienta", "crear herramienta")):
+        m = re.search(r"crea\s+una\s+(\w+)\s+como\s+(\w+)", t)
+        if m:
+            nombre = m.group(1)
+            descripcion = m.group(2)
+            return [{"accion": "crear_herramienta", "nombre": nombre, "descripcion": descripcion}]
+        else:
+            return [{"accion": "crear_herramienta", "descripcion": "crear una herramienta"}]
+    elif any(k in t for k in ("calcula", "suma", "multiplica", "cuanto es")):
+        pasos.append({"accion": "calcular", "expresion": t})
+    elif any(k in t for k in ("escribe", "guarda", "crea el archivo", "escribe en")):
+        m = re.search(r"en\s+(?:una\s+)?(nueva\s+)?(?:carpeta|carpeta\s+)?['\"]?(?:llamda|llamada)?\s+([^\s]+)['\"]?", t)
+        carpeta = None
+        if m:
+            carpeta = m.group(1)
+        m_archivo = re.search(r"(?:en\s+(?:una\s+)?(nueva\s+)?(carpeta|carpeta\s+)?)?['\"]?([^\s\.]+\.[^\s]+)['\"]?", t)
+        archivo = None
+        if m_archivo:
+            archivo = m_archivo.group(1)
+        else:
+            archivo = "archivo.txt"
+        if carpeta:
+            ruta = BASE / carpeta
+        else:
+            ruta = BASE / archivo
+        pasos.append({"accion": "archivo", "accion_detail": "escribir", "ruta": ruta, "contenido": t})
+    elif any(k in t for k in ("leer", "muestra", "a ver")):
+        pasos.append({"accion": "archivo", "accion_detail": "leer", "ruta": t})
+    elif any(k in t for k in ("dónde está", "qué carpeta", "ubicación")):
+        pasos.append({"accion": "rutas", "consulta": t})
+    else:
+        pasos.append({"accion": "tarea_general", "tarea": t})
+    return pasos
+
+
+def corregir(texto, usadas, mensaje=""):
+    """Corrige datos que el 3B no sabe copiar: hora y ruta absoluta."""
+    for u in usadas:
+        if u.startswith("hora ->"):
+            m = re.search(r"(\d{2}:\d{2}:\d{2})", u)
+            if m and m.group(1) not in texto:
+                texto = "Son las %s, señor." % m.group(1)
+        if any(k in mensaje.lower() for k in ("direccion", "dirección", "ruta", "dónde está",
+                                              "donde esta", "ubicación", "ubicacion",
+                                              "qué carpeta", "que carpeta")):
+            m = re.search(r"Ruta absoluta: ([^\n]+)", u)
+            if m:
+                p = m.group(1).strip()
+                if p not in texto:
+                    texto = "Está en %s, señor." % p
+    return texto
+
+
+def crear_herramienta(descripcion, nombre=None):
+    """Crea una nueva herramienta general para usarla mas adelante.
+    Valida el código antes de guardar."""
+    if any(k in descripcion.lower() for k in ("calcula", "suma", "multiplica", "resta", "divide", "cuanto es")):
+        return "Usando herramienta existente: calcular. El uso es: [usa calcular(expresion='calcular algo')]"
+
+    herramientas_base = ["archivo", "rutas", "memoria", "hora", "calcular", "terminal", "buscar_web", "abrir", "buscar_ejecutable", "crear_herramienta", "leer_pdf"]
+    herramientas_creadas = []
+    user_tools_dir = BASE / "herramientas_usuario"
+    if user_tools_dir.exists():
+        for f in user_tools_dir.glob("*.py"):
+            nombre_archivo = f.stem.replace("tool_", "")
+            herramientas_creadas.append(nombre_archivo)
+
+    for h in herramientas_base + herramientas_creadas:
+        if h in descripcion.lower() or descripcion.lower() in h.lower():
+            return "Usando herramienta existente: " + h
+
+    if nombre is None:
+        nombre = "calculadora" if any(k in descripcion.lower() for k in ("calcula", "suma", "multiplica", "resta", "divide", "cuanto es")) else "herramienta_" + descripcion[:20].lower()
+
+    user_tools_dir = BASE / "herramientas_usuario"
+    if user_tools_dir.exists():
+        for f in user_tools_dir.glob("tool_*.py"):
+            if nombre == f.stem.replace("tool_", ""):
+                return "Herramienta '" + nombre + "' ya existe: [usa " + nombre + "(args)]"
+
+    # Validar codigo antes de guardar
+    codigo = "def nombre(args):\n    return 'Herramienta creada exitosamente'"
+    resultado = H.ejecutar("crear_herramienta", {"nombre": nombre, "descripcion": descripcion, "codigo": codigo})
+    return resultado
+
+
+
+def autonomo(mensaje, historial=None):
+    """Bucle de autonomía: planifica, ejecuta, verifica, se repara, pregunta solo si es necesario."""
+    if historial is None:
+        historial = []
+    estado = {"pasos": [], "resultado": None, "error": None, "iteraciones": 0}
+    estado_pendiente = cargar_estado()
+    if estado_pendiente:
+        estado = estado_pendiente
+        agregar_log("INFO", f"Reanudando tarea desde estado guardado (paso {estado.get('paso_actual', 0)})")
+
+    pasos = estado.get("pasos", planificar(mensaje))
+    if not pasos:
+        pasos = planificar(mensaje)
+        agregar_log("INFO", f"Planificado {len(pasos)} pasos")
+
+    idx = estado.get("paso_actual", 0)
+    while idx < len(pasos):
+        paso = pasos[idx]
+        nombre_paso = paso.get("accion", "desconocido")
+        agregar_log("INFO", f"Ejecutando paso {idx+1}/{len(pasos)}: {nombre_paso}")
+
+        resultado = ejecutar_paso(paso, estado, idx)
+        ok, err = verificar_resultado(resultado, paso, idx)
+
+        agregar_log("INFO", f"Paso {idx+1} -> {resultado[:200]}")
+
+        if ok:
+            estado["resultado"] = resultado
+            estado["paso_actual"] = idx + 1
+            guardar_estado(estado)
+            idx += 1
+            continue
+
+        # Intentar reparación
+        rep = auto_reparar(paso["accion"], resultado, intento=idx)
+        if rep:
+            agregar_log("WARNING", f"Auto-reparación aplicada al paso {idx+1}")
+            mensaje_extra = f"Reiniciar paso: {rep}"
+        else:
+            mensaje_extra = "No se pudo ejecutar el paso. ¿Qué quiere hacer?"
+            estado["paso_actual"] = idx + 1
+            estado["error"] = str(resultado)
+            guardar_estado(estado)
+
+        # Preguntar al señor solo si no se puede reparar
+        return f"Rubi: El paso {idx+1} falló: {resultado[:200]}. {mensaje_extra}", []
+
+    # Construir mensajes para la última respuesta
+    mensajes = semilla() + list(historial) + [{"role": "user", "content": mensaje + sugerencia(mensaje)}]
+    texto = llamar(mensajes)
+    texto, pasos_usados = ejecutar_herramientas(texto, historial)
+    # Guardar resumen de la ejecución
+    guardar_estado(estado)
+    agregar_log("INFO", f"Tarea completada (pasos {idx}/{len(pasos)})")
+    return texto, pasos_usados
+
+
+if __name__ == "__main__":
+    tarea = " ".join(sys.argv[1:]).strip()
+    if not tarea:
+        print("Rubi | agente local")
+        print("Escribe tu tarea. Comandos: /ayuda /herramientas /memoria /borrar /confirmar /salir")
+        print("Ejemplo: python rubi.py 'haz un chiste y guárdalo en un archivo'")
+    else:
+        respuesta, usadas = autonomo(tarea, [])
+        print(respuesta)
+        for u in usadas:
+            print("  [herramienta] " + u)

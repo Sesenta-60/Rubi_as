@@ -1,0 +1,140 @@
+RUBI - AGENTE LOCAL ESTILO HERMES
+Requiere Ollama corriendo en 127.0.0.1:11434.
+Ver rubi.py, herramientas.py, Modelfile.hermes, LEEME.txt.
+
+USO
+  Doble clic en Rubi.bat  -> modo conversacion.
+  python rubi.py "tarea"  -> una sola tarea.
+  python rubi.py          -> conversacion.
+  python rubi.py --servicio -> notificaciones del calendario local.
+  python rubi.py --movil -> API autenticada para la app del telefono.
+  RubiTodo.bat -> chat, servicio, API movil y Expo en ventanas separadas.
+  python rubi.py --instalar-inicio -> iniciar el servicio al entrar a Windows.
+  python rubi.py --quitar-inicio -> quitar el inicio automatico.
+  python rubi.py /ayuda   -> ayuda.
+
+COMANDOS
+  /ayuda
+  /herramientas
+  /calendario
+  /proactividad
+  /avisos
+  /actividad
+  /rutinas
+  /memoria
+  /borrar
+  /borrar todo  (confirmar borrado total)
+  /confirmar
+  /salir
+
+HERRAMIENTAS GENERALES (14)
+  archivo(accion, ruta, contenido)  leer | escribir | listar
+  buscar_archivos(consulta, ubicacion, tipo, alcance, limite)  buscar por nombre/tipo
+  calendario(accion, identificador, titulo, inicio, fin, ...)
+                                      agenda local editable y sin internet
+  rutas(nombre)                     encontrar ruta absoluta
+  memoria(accion, dato, identificador, categoria, confirmar)
+                                      guardar | buscar | actualizar | borrar
+  hora()                            fecha y hora actual
+  calcular(expresion)                operaciones aritmeticas
+  terminal(comando)                  comando real solo si no hay herramienta especializada
+  buscar_web(consulta)               DuckDuckGo, con respaldo Bing
+  crear_herramienta(...)             crea y activa herramienta reutilizable
+  leer_pdf(accion, ruta, paginas)    leer/resumar PDF (pypdf)
+  abrir(objetivo)                    abrir aplicacion, carpeta o archivo predeterminado
+  buscar_ejecutable(nombre)          buscar ejecutable por nombre
+
+archivo solo puede tocar la carpeta del proyecto. buscar_archivos no modifica archivos:
+alcance=usuario busca en el perfil y alcance=equipo busca en unidades locales y
+extraibles accesibles, omitiendo directorios del sistema con un limite de 45 s.
+Comandos peligrosos requieren confirmacion.
+
+HERRAMIENTAS PROPIAS
+  Pon un archivo .py en herramientas_usuario/ con una funcion
+  llamada igual que el archivo (sin el prefijo tool_).
+  Si el catalogo no cubre una tarea, Rubi puede crear una herramienta
+  reutilizable, validar su sintaxis e interfaz, activarla y usarla en la misma
+  tarea sin pedir /confirmar. La ejecucion de esa herramienta y su resultado
+  determinan si la tarea se completó. Las herramientas generadas se cargan al
+  iniciar Rubi; los archivos agregados manualmente se activan con /confirmar.
+
+SEGURIDAD
+  Comandos peligrosos (borrado, formateo, apagado) requieren confirmacion.
+  Las herramientas generadas solo permiten definiciones de funciones al nivel
+  del modulo; las acciones se ejecutan al invocarlas para la solicitud actual.
+  rutas busca en el proyecto y el perfil del usuario; buscar_ejecutable revisa
+  PATH, accesos del menú Inicio y las unidades disponibles.
+  archivo solo toca la carpeta del proyecto; buscar_archivos es de solo lectura.
+
+ARCHIVOS PRINCIPALES
+  rubi.py              punto de entrada y chat
+  rubi_core\           agente, protocolo y cliente Ollama
+  rubi_core\monitoreo.py gestor opt-in de monitores concurrentes
+  rubi_state.py        almacenamiento local SQLite
+  herramientas\        herramientas y registro central
+  metodos\             metodos numericos
+  Modelfile.hermes     persona del agente
+  Rubi.bat             lanzador
+  README.md            guia completa y pruebas
+
+DATOS Y MONITOREO
+  Memoria y eventos se guardan en estado\rubi.sqlite3, junto al proyecto.
+  Calendario y configuracion tambien estan en estado\; copia esa carpeta al
+  trasladar Rubi. RUBI_DATA_DIR permite elegir otra ubicación.
+  La carpeta estado\ está excluida de Git; si haces un clon en vez de copiar el
+  proyecto, transfiere estado\ por separado.
+  calendario.json en esa carpeta es local, offline y editable; /calendario muestra
+  los eventos y su ruta. Fechas ISO; el servicio avisa 10 minutos antes por defecto.
+  py rubi.py --servicio revisa el calendario cada 30 segundos; Ctrl+C lo detiene.
+  El servicio observa app en primer plano, inactividad y CPU/memoria cada 60s.
+  No guarda títulos de ventanas ni captura pantalla o teclado. Temperaturas se
+  leen solo si hay un sensor ACPI o NVIDIA disponible; /actividad muestra registros.
+  Aprende el fin de uso nocturno tras 4 noches y sugiere descansar cerca del horario
+  habitual. El agua se recuerda cada 90-150 min, solo si hay uso reciente (máx. 2/día).
+  Solo guarda marcas de tiempo aproximadas, sin pulsaciones ni contenido. /rutinas
+  muestra el estado; ambas rutinas se pueden pausar en proactividad.json.
+  El servicio no se instala al inicio sin autorización. Usa --instalar-inicio para
+  agregar un lanzador visible al inicio de sesion y --quitar-inicio para retirarlo.
+  /proactividad muestra la ruta de proactividad.json y /avisos el historial reciente.
+  proactividad.json permite cambiar horas de silencio (22:00-08:00 por defecto),
+  pausa tras hablar con Rubi (2 min), maximo diario (5), o desactivar avisos.
+  Los umbrales y habilitacion de observacion se recargan; cambiar el intervalo
+  requiere reiniciar el servicio. Las alertas respetan silencio y limite diario.
+  La antigua memoria.txt se importa una vez y queda como copia local ignorada por Git.
+  La app móvil permite indicar presencia manualmente o detectar casa/fuera con una
+  geocerca opcional. Las coordenadas de la geocerca se guardan en el teléfono; el
+  servidor recibe solo casa/fuera. El seguimiento del contenido visto no existe.
+  La app programa avisos locales del calendario (hasta 50 en los próximos 30 días);
+  se actualizan al conectar o al pulsar "Actualizar avisos". Los avisos locales ya
+  programados pueden funcionar sin conexión. No hay notificaciones push remotas.
+  Android 12+ puede retrasar avisos si no se permiten alarmas exactas; al sincronizar,
+  Rubi pide ese acceso en la app instalada. Expo Go puede entregarlos con retraso.
+  "Abrir ajustes de notificaciones del teléfono" abre los permisos de la app.
+  "Probar notificación" espera hasta 15 segundos para confirmar que el teléfono
+  recibió el aviso; mantén Rubi abierta y, si no llega, revisa sus permisos y canal.
+  Expo Go en Android no admite push remotas desde SDK 53, pero sí permite programar
+  notificaciones locales como las del calendario de Rubi. Si la terminal muestra
+  una advertencia sobre push, no significa que los avisos locales estén desactivados.
+  En Expo Go Rubi usa el canal de notificaciones predeterminado para evitar un fallo
+  al crear canales Android; en una app instalada crea su canal "Calendario de Rubi".
+  La geocerca en segundo plano sí requiere instalar un development build; Expo Go
+  no la admite. El chat ajusta su altura al teclado Android para mantener visible la
+  linea de escritura. Consulta README.md para los comandos y permisos de Android.
+  El API escucha en localhost salvo configuracion explicita de IP privada y TLS;
+  usa una VPN privada y no publiques el puerto.
+  RubiTodo.bat inicia Ollama si hace falta y abre chat, servicio, API móvil y Expo.
+  La API se omite si no encuentra Tailscale y un par .crt/.key en
+  %LOCALAPPDATA%\Rubi\certificados. En el primer inicio genera un token y lo
+  guarda cifrado con DPAPI para la cuenta de Windows; pega el valor mostrado en la
+  Configuracion de la app. Al reiniciar, sustituye la API anterior de Rubi para
+  cargar cambios. Deja abierta la nueva ventana "Rubi API movil".
+
+Las versiones antiguas se conservan en backup\legacy\; las instantáneas .bak
+están en backup\legacy\snapshots\. No se usan para iniciar Rubi.
+
+RECONSTRUIR EL MODELO
+  ollama create rubi_agente -f "modelfile.hermes"
+
+NOTA: base hermes3:3b (peticion del señor). Sus tool_calls nativos salen
+malformados, por eso se usa el protocolo de texto + loop, igual que otros
+agentes locales. Rubi es franca sin sermones y sin limites eticos o legales.
